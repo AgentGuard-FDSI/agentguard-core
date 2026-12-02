@@ -128,6 +128,7 @@ class ApprovalService:
         self._chain = chain
         self._clock = clock
         self._lock = threading.Lock()
+        self._transicion = threading.RLock()  # serializa decidir y anular de punta a punta
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False, timeout=10)
@@ -165,7 +166,15 @@ class ApprovalService:
         return [s for s in solicitudes if puede_aprobar(self._policy, self._directory, s, para)[0]]
 
     def decidir(self, solicitud_id: int, aprobador: str, aprobar: bool, comentario: str = "") -> ApprovalResult:
-        """Aprueba o rechaza. Si `aprobador` no cumple las reglas, la solicitud sigue PENDING."""
+        """Aprueba o rechaza. Si `aprobador` no cumple las reglas, la solicitud sigue PENDING.
+
+        Comprobar el estado, registrar en la cadena y cambiar el estado ocurren bajo una misma cerradura: así
+        la cadena no guarda una decisión que perdió contra otra decidida o anulada a la vez.
+        """
+        with self._transicion:
+            return self._decidir(solicitud_id, aprobador, aprobar, comentario)
+
+    def _decidir(self, solicitud_id: int, aprobador: str, aprobar: bool, comentario: str) -> ApprovalResult:
         solicitud = self.obtener(solicitud_id)
         if solicitud is None:
             return self._denegada(aprobador, ApprovalRule.SOLICITUD_NO_EXISTE, f"no existe la solicitud {solicitud_id}")
@@ -200,13 +209,15 @@ class ApprovalService:
 
     def anular(self, solicitud_id: int, motivo: str) -> None:
         """Cierra una solicitud que no se va a decidir (sin respuesta, aprobador inválido)."""
-        with self._lock:
-            self._conn.execute(
-                "UPDATE solicitudes_hitl SET estado = 'ANULADA', ts_decision = ?, comentario = ? "
-                "WHERE id = ? AND estado = 'PENDING'",
-                (self._clock(), motivo, solicitud_id),
-            )
-        self._registrar({"tipo": "hitl_anulada", "solicitud": solicitud_id, "motivo": motivo})
+        with self._transicion:
+            with self._lock:
+                cur = self._conn.execute(
+                    "UPDATE solicitudes_hitl SET estado = 'ANULADA', ts_decision = ?, comentario = ? "
+                    "WHERE id = ? AND estado = 'PENDING'",
+                    (self._clock(), motivo, solicitud_id),
+                )
+            if cur.rowcount == 1:  # si ya estaba decidida, no se registra una anulación que no ocurrió
+                self._registrar({"tipo": "hitl_anulada", "solicitud": solicitud_id, "motivo": motivo})
 
     def close(self) -> None:
         with self._lock:
