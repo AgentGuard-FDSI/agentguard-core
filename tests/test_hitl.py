@@ -234,6 +234,38 @@ def test_la_solicitud_y_la_decision_quedan_en_el_log_encadenado(policy, director
     assert cadena.verify().ok
 
 
+def test_decisiones_simultaneas_dejan_una_sola_decision_en_la_cadena(policy, directorio):
+    cadena = AuditChain()
+    servicio = ApprovalService(policy, directorio, chain=cadena)
+    id_ = servicio.solicitar(solicitud())
+    hilos = [threading.Thread(target=servicio.decidir, args=(id_, a, i % 2 == 0))
+             for i, a in enumerate([LINA.usuario, LUCAS.usuario, GLORIA.usuario, LINA.usuario] * 3)]
+    [h.start() for h in hilos]
+    [h.join() for h in hilos]
+    decisiones = [e.record for e in cadena.entries() if e.record["tipo"] == "hitl_decidida"]
+    assert len(decisiones) == 1
+    assert decisiones[0]["estado"] == servicio.obtener(id_).estado
+    assert cadena.verify().ok
+
+
+def test_anular_una_solicitud_ya_decidida_no_deja_una_anulacion_falsa_en_la_cadena(policy, directorio):
+    cadena = AuditChain()
+    servicio = ApprovalService(policy, directorio, chain=cadena)
+    id_ = servicio.solicitar(solicitud())
+    servicio.decidir(id_, LINA.usuario, True)
+    servicio.anular(id_, "sin respuesta")  # llega tarde: el aprobador ya decidió
+    assert servicio.obtener(id_).estado == "APPROVED"
+    assert [e.record["tipo"] for e in cadena.entries()] == ["hitl_solicitada", "hitl_decidida"]
+
+
+def test_anular_una_solicitud_pendiente_si_queda_registrada(policy, directorio):
+    cadena = AuditChain()
+    servicio = ApprovalService(policy, directorio, chain=cadena)
+    id_ = servicio.solicitar(solicitud())
+    servicio.anular(id_, "sin respuesta")
+    assert [e.record["tipo"] for e in cadena.entries()] == ["hitl_solicitada", "hitl_anulada"]
+
+
 class _CadenaQueFalla:
     def append(self, record):
         raise OSError("disco lleno")
